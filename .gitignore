@@ -1,0 +1,40 @@
+# ===== 仓库内容：正式版全套（固件 + 电脑端 + exe + 教程 + zip）=====
+# 以下全部为本地开发/运行过程文件，不入库
+
+# 根目录开发副本与临时文件（正式版以 正式版/ 目录为准）
+/firmware/
+/mqtt/
+/hub.py
+/web_dashboard.py
+/dock_events.csv
+/__pycache__/
+/_scratch/
+/_index_srv/
+/cp210x-driver/
+/idx_*.json
+/dl_*.json
+/manifest_*.json
+/下载esp32离线包.py
+/收尾-安装并关机.py
+/收尾日志.txt
+/模拟测试.py
+/自检-全链路.py
+/守护启动.vbs
+/重置Arduino配置.bat
+/启动-*.bat
+
+# 正式版内的运行产物
+正式版/logs/
+正式版/电脑端/logs/
+正式版/电脑端/__pycache__/
+正式版/电脑端/_build/
+正式版/电脑端/_py.txt
+正式版/电脑端/run_out.txt
+正式版/电脑端/dock_events.csv
+正式版/dock_events.csv
+
+# 通用垃圾
+*.pyc
+*.log
+Thumbs.db
+desktop.ini
