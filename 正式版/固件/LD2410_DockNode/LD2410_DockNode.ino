@@ -9,12 +9,13 @@
  *   雷达 TX     → GPIO16      （交叉）
  *   雷达 RX     → GPIO17      （交叉）
  *
- * 判定逻辑（正式版，与测试版的区别）：
- *   有车 = 雷达报告有目标(target!=0) 且 距离在 MAX_DIST_CM 内 且 能量>=MIN_ENERGY，
- *          持续 ARRIVE_HOLD_SEC 秒。
- *   离场 = 雷达报告无目标(target=0)，持续 LEAVE_HOLD_SEC 秒。
- *   ★ 距离是「上限」不是「卡死值」：LD2410C 最近只能测到约 30cm（物理盲区），
- *     所以 MAX_DIST_CM 必须 > 30，否则永远判不出有车。正式值 350cm 覆盖垛口范围。
+ * 判定逻辑（v1.3 最终版）：
+ *   有效目标 = 雷达报告有目标(target!=0) 且 三个距离字段(detect/still/move)中
+ *             至少一个落在 [MIN_DIST_CM, MAX_DIST_CM] 内 且 能量>=MIN_ENERGY。
+ *   有车 = 有效目标持续 ARRIVE_HOLD_SEC 秒（带 GLITCH_MS 粘滞，抗单帧抖动）。
+ *   离场 = 距上一次有效目标 ≥ LEAVE_HOLD_SEC 秒（只看时间，不受抖动影响）。
+ *   雷达断线 = 超过 RADAR_TIMEOUT_MS 无数据帧 → 1 秒快速离场 + 看板橙色告警。
+ *   ★ 开机默认空闲：没车时盲区自反射(约4cm)被 MIN_DIST_CM 挡掉，永远凑不满 2 秒。
  *
  * v1.2 关键修复 —— 静止目标误判离场：
  *   LD2410C 出厂默认静态门限约 50，静止人体/停稳车辆（呼吸级微动，能量常为
@@ -22,14 +23,19 @@
  *   v1.2 启动时自动下发配置：所有距离段运动/静态门限 = SENS值（默认20），
  *   并把离场防抖加到 60 秒。配置失败不影响主流程（仅打印提示）。
  *
- * v1.3 关键修复（两处）：
+ * v1.3 关键修复（5 项）：
  *   1. 配置协议彻底修正：LD2410C 用标准帧 FD FC FB FA + len + cmd + 04 03 02 01，
  *      且 0x10/0x11 设置门限每次只能设一个距离段（门限值 2 字节小端）。
  *      v1.2 误用了旧版 FF 开头协议 + 9 段一帧 → 雷达不认 → 全 FAIL。
- *      v1.3 逐门限（0~8 段）下发并严格校验 ACK（命令码+状态码=0x00）。
+ *      v1.3 逐门限（0~8 段）下发，ACK 按自带长度定位帧尾，校验命令码+状态码。
  *   2. 新增 MIN_DIST_CM 盲区过滤：雷达会"看见"自己（约 4cm 处，能量 69 级别的
  *      自反射噪声）。没有下限过滤时，垛口明明没车也会被判"有车"。
- *      有效目标 = MIN_DIST_CM ≤ 距离 ≤ MAX_DIST_CM 且 能量 ≥ MIN_ENERGY。
+ *   3. pickValid() 逐候选挑选有效距离：detect/still/move 三个字段里只要有一个
+ *      落在有效区间就采用——避免真目标被占据 detectDist 的自噪声顶掉。
+ *   4. 防抖抗抖动：离场改为「距上次有效目标多久」（单帧抖动不再重置计时）；
+ *      到车按「真实有效帧累计时长」判定，GLITCH_MS 粘滞只保持状态、不计入累计
+ *      （否则 1.4 秒有效 + 1 秒粘滞会凑满 2 秒误判到车）。
+ *   5. 兜底自愈：enter-cfg 失败重试一次；启动 5 秒仍无数据帧则重发退出配置命令。
  *
  * MQTT 主题（hub.py / web_dashboard.py 订阅）：
  *   dock/<DOCK_ID>/presence  状态 JSON（变化时 + 每 HEARTBEAT_SEC 心跳，retain）
@@ -56,8 +62,10 @@ const uint16_t MQTT_PORT = 1883;
 #define MIN_ENERGY        20     // 能量门限：低于此值视为噪声
 #define ARRIVE_HOLD_SEC    2     // 连续「有目标」2 秒 → 判定到车（防抖）
 #define LEAVE_HOLD_SEC    60     // 连续「无目标」60 秒 → 判定离场（v1.2: 30→60，防静止目标偶发丢失）
+#define GLITCH_MS       1000     // 到车防抖粘滞(ms)：容忍自噪声/真目标交替造成的单帧抖动
 #define HEARTBEAT_SEC     30     // 心跳上报间隔(秒)
 #define RADAR_TIMEOUT_MS  3000   // 雷达无数据超过 3 秒 → 视为雷达断线，立即离场（拔线/断电检测）
+#define FRAME_FRESH_MS    500    // 数据新鲜度：超过此毫数无新帧 → 旧数据作废（防断线后陈旧值继续参与判定）
 
 /* v1.2 门限自动配置 —— 解决「静止目标被雷达滤掉」 */
 #define SENS_ALL_GATES    20     // 全部距离段（0~8）运动+静态门限统一设为此值
@@ -87,8 +95,9 @@ uint8_t buf[256];
 size_t  blen = 0;
 
 bool     present = false;       // 最终判定：有车
-bool     lastRaw = false;
-uint32_t rawSince = 0;
+bool     lastRaw = false;      // 「粘滞后的有效目标」上一次状态（到车防抖用）
+uint32_t lastValidMs = 0;      // 最近一次出现有效目标的时间（离场判定只看它）
+bool     everValid = false;    // 开机以来是否出现过有效目标
 uint32_t presentSince = 0;
 uint32_t lastPublish = 0;
 uint32_t lastMqttTry = 0;
@@ -146,13 +155,25 @@ void parseBuffer() {
   }
 }
 
-/* 供判定与上报共用的距离/能量取值：
-   距离优先 detectDist（雷达综合检测距离），为 0 时回退 still/move；
-   能量取 move/still 中较大者。*/
-static void pick(uint16_t &dist, uint8_t &energy) {
-  dist = st.detectDist;
-  if (dist == 0) dist = (st.stillDist > 0) ? st.stillDist : st.moveDist;
+/* 取"有效目标"的距离与能量（v1.3）：
+   雷达一帧里有三个距离：detectDist（综合）、stillDist（静态）、moveDist（运动）。
+   盲区自反射（约 4cm）常占据 detectDist，而真目标在 still/move 里。
+   ★ 必须逐个挑「落在 [MIN_DIST_CM, MAX_DIST_CM] 内」的候选，
+     而不是只取 detectDist 再判断——否则真目标会被自噪声顶掉。
+   能量取 move/still 中较大者（与 v1.2 语义一致）。
+   返回 true = 存在有效距离；返回 false 时 dist 仍给出最近候选，仅供打印/上报。 */
+static bool pickValid(uint16_t &dist, uint8_t &energy) {
+  const uint16_t cand[3] = { st.detectDist, st.stillDist, st.moveDist };
   energy = (st.stillEnergy > st.moveEnergy) ? st.stillEnergy : st.moveEnergy;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (cand[i] >= MIN_DIST_CM && cand[i] <= MAX_DIST_CM) {
+      dist = cand[i];
+      return true;
+    }
+  }
+  dist = cand[0];
+  if (dist == 0) dist = (cand[1] > 0) ? cand[1] : cand[2];
+  return false;
 }
 
 /* ---------------- v1.3 雷达门限自动配置（标准协议） ----------------
@@ -178,20 +199,21 @@ static bool radarCmdAck(const uint8_t *data, uint16_t n, const char *name) {
   while (Serial2.available()) Serial2.read();     // 冲掉残留字节（周期数据帧片段）
   Serial2.write(f, n + 10);
 
-  uint8_t  r[32];
+  uint8_t  r[48];
   size_t   rn = 0;
   uint32_t t0 = millis();
   bool     ok = false;
   while (millis() - t0 < 300) {                   // ACK 通常 10ms 内返回，300ms 兜底
     while (Serial2.available() && rn < sizeof(r)) r[rn++] = Serial2.read();
-    for (size_t i = 0; i + 12 <= rn; i++) {
-      if (r[i] == 0xFD && r[i+1] == 0xFC && r[i+2] == 0xFB && r[i+3] == 0xFA &&
-          r[i+4] == 0x02 && r[i+5] == 0x00 &&
-          r[i+6] == data[0] && r[i+7] == 0x00 &&          // 命令码匹配 + 状态成功
-          r[i+8] == 0x04 && r[i+9] == 0x03 &&
-          r[i+10] == 0x02 && r[i+11] == 0x01) {
-        ok = true; break;
-      }
+    for (size_t i = 0; i + 10 <= rn; i++) {
+      if (r[i] != 0xFD || r[i+1] != 0xFC || r[i+2] != 0xFB || r[i+3] != 0xFA) continue;
+      uint16_t alen = (uint16_t)r[i+4] | ((uint16_t)r[i+5] << 8);  // ACK 数据长度（标准为 2）
+      if (alen < 2 || alen > 16) continue;
+      size_t tail = i + 6 + alen;
+      if (tail + 4 > rn) continue;                                 // 帧未收全
+      if (r[i+6] != data[0] || r[i+7] != 0x00) continue;           // 命令码匹配 + 状态成功
+      if (r[tail] == 0x04 && r[tail+1] == 0x03 &&
+          r[tail+2] == 0x02 && r[tail+3] == 0x01) { ok = true; break; }
     }
     if (ok) break;
     delay(5);
@@ -206,6 +228,10 @@ void configureRadarSensitivity() {
 
   const uint8_t enter[] = {0x01};                 // 进入配置模式
   bool ok1 = radarCmdAck(enter, 1, "enter-cfg");
+  if (!ok1) {                                     // 雷达上电慢时首次会失败，500ms 后重试一次
+    delay(500);
+    ok1 = radarCmdAck(enter, 1, "enter-retry");
+  }
 
   bool ok2 = true, ok3 = true;
   if (ok1) {
@@ -230,7 +256,7 @@ void publishState(bool force) {
   if (!mqtt.connected()) return;
   if (!force && millis() - lastPublish < (uint32_t)HEARTBEAT_SEC * 1000UL) return;
 
-  uint16_t dist; uint8_t energy; pick(dist, energy);
+  uint16_t dist; uint8_t energy; pickValid(dist, energy);
   unsigned long dur = present ? (millis() - presentSince) / 1000UL : 0;
 
   char payload[320];
@@ -300,7 +326,7 @@ void setup() {
                 LEAVE_HOLD_SEC, SENS_ALL_GATES);
 
   Serial2.begin(256000, SERIAL_8N1, 16, 17);
-  configureRadarSensitivity();   // v1.2: 降低运动/静态门限，防静止目标被滤掉
+  configureRadarSensitivity();   // v1.3: 标准协议逐门限下发，降低运动/静态门限防静止目标被滤掉
   ensureWifi();
   lastMqttTry = millis() - 5000;   // 允许立刻尝试一次
 }
@@ -327,26 +353,52 @@ void loop() {
     publishState(true);
   }
 
-  // 3) 原始判定：雷达在线 + 有目标 + 距离在[盲区下限, 上限]内 + 能量够
-  //    ★ MIN_DIST_CM 过滤盲区自反射（雷达自己/安装载体，实测约 4cm 能量 69）
-  uint16_t dist; uint8_t energy; pick(dist, energy);
-  bool rawNow = radarOnline && (st.target != 0) && (dist > 0) &&
-                (dist >= MIN_DIST_CM) && (dist <= MAX_DIST_CM) &&
+  // 2.2) ★ 兜底自愈：启动 5 秒后雷达仍无任何数据帧 → 可能卡在配置模式，重发退出命令
+  static bool exitRetried = false;
+  if (!exitRetried && millis() > 5000 && lastFrameMs == 0) {
+    exitRetried = true;
+    const uint8_t exitCmd[] = {0x02, 0x00};
+    radarCmdAck(exitCmd, 2, "exit-retry");
+  }
+
+  // 3) 原始判定：雷达在线 + 有目标 + 存在有效距离(40~350cm) + 能量够
+  //    ★ 盲区自反射（约 4cm 能量 69）由 pickValid() 的 MIN_DIST_CM 下限挡掉
+  uint16_t dist; uint8_t energy;
+  bool hasValid = pickValid(dist, energy);
+  // ★ 数据新鲜度：雷达停发帧后 st 里的旧值必须作废，否则断线后的 3 秒超时窗口内
+  //   会继续按陈旧数据累计有效时长，凑满 2 秒误判到车
+  bool frameFresh = (lastFrameMs > 0) && (millis() - lastFrameMs <= FRAME_FRESH_MS);
+  bool rawNow = radarOnline && frameFresh && (st.target != 0) && hasValid &&
                 (energy >= MIN_ENERGY);
 
-  if (rawNow != lastRaw) { lastRaw = rawNow; rawSince = millis(); }
-  uint32_t settle = millis() - rawSince;
+  // 3.1) 记录「最近一次有效目标」的时间 —— 离场只看它，不受单帧抖动影响
+  if (rawNow) { lastValidMs = millis(); everValid = true; }
+  uint32_t sinceValid = everValid ? (millis() - lastValidMs) : millis();
 
-  // 3) 防抖状态机
-  if (!present && rawNow && settle >= (uint32_t)ARRIVE_HOLD_SEC * 1000UL) {
+  // 3.2) 到车防抖：累计「真实有效帧」时长，凑满 ARRIVE_HOLD_SEC 才算到车
+  //      · 粘滞(GLITCH_MS)只用于保持状态不中断，不计入累计 —— 防断线/抖动凑满 2 秒误判
+  //      · 累计步长封顶 200ms —— 防 loop 阻塞(如重发配置命令)造成大步长误累计
+  static uint32_t validAccum = 0;
+  static uint32_t lastStepMs = 0;
+  uint32_t dt = (lastStepMs == 0) ? 0 : (millis() - lastStepMs);
+  if (dt > 200) dt = 0;
+  lastStepMs = millis();
+
+  bool rawHold = rawNow || (radarOnline && everValid &&
+                            (millis() - lastValidMs <= GLITCH_MS));
+  if (rawHold != lastRaw) { lastRaw = rawHold; validAccum = 0; }
+  if (rawNow) validAccum += dt;                 // ★ 只累计真实有效目标
+
+  // 3.3) 状态机
+  if (!present && rawHold && validAccum >= (uint32_t)ARRIVE_HOLD_SEC * 1000UL) {
     present = true;
     presentSince = millis();
     Serial.printf("[STATE] 到车 DOCK=%d dist=%ucm energy=%u\n", DOCK_ID, dist, energy);
     publishState(true);
   }
-  // 雷达断线时快速离场（1秒），正常无目标走防抖（LEAVE_HOLD_SEC）
+  // 离场：距上次有效目标 ≥ 防抖时长（雷达断线时 1 秒快速离场）
   uint32_t leaveHold = radarOnline ? (uint32_t)LEAVE_HOLD_SEC * 1000UL : 1000UL;
-  if (present && !rawNow && settle >= leaveHold) {
+  if (present && sinceValid >= leaveHold) {
     unsigned long dur = (millis() - presentSince) / 1000UL;
     present = false;
     Serial.printf("[STATE] 离场 DOCK=%d 停留 %lus%s\n", DOCK_ID, dur,
