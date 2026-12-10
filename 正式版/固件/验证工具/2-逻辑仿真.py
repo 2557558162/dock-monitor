@@ -61,12 +61,12 @@ class Sim:
         self.lastFrameMs=self.t; self.everFrame=True
     def pickValid(self):
         cand=[self.st['detectDist'],self.st['stillDist'],self.st['moveDist']]
-        energy=max(self.st['stillEnergy'],self.st['moveEnergy'])
-        for c in cand:
-            if MIN_DIST<=c<=MAX_DIST: return True,c,energy
+        candE=[max(self.st['stillEnergy'],self.st['moveEnergy']),self.st['stillEnergy'],self.st['moveEnergy']]
+        for c,e in zip(cand,candE):
+            if MIN_DIST<=c<=MAX_DIST: return True,c,e
         dd=cand[0]
         if dd==0: dd=cand[1] if cand[1]>0 else cand[2]
-        return False,dd,energy
+        return False,dd,candE[0]
     def feed(self,data):
         for b in data:
             if self.blen<256: self.buf.append(b); self.blen+=1
@@ -183,6 +183,14 @@ if __name__ == "__main__":
     check("配置成功后不再重试", not any(e[0]=="cfg_retry" for e in s.events))
     s=Sim(); s.cfgOk=False; s.run(120000, lambda t: b"")
     check("从未收到数据帧时不重试配置", not any(e[0]=="cfg_retry" for e in s.events))
+
+    print("\n=== E. v1.5 能量与距离配对 ===")
+    s=Sim(); s.run(20000, lambda t: data_frame(3,30,100,60,5,0))
+    check("运动=30cm盲区高能量 + 静止=60cm低能量 不判到车", not s.present)
+    s=Sim(); s.run(10000, lambda t: data_frame(3,30,100,60,45,0))
+    check("运动=30cm盲区 + 静止=60cm足够能量 正常到车", s.present)
+    s=Sim(); s.run(10000, lambda t: data_frame(1,0,0,120,0,0) if False else data_frame(1,120,60,0,0,0))
+    check("纯运动目标120cm 正常到车", s.present)
 
     print("\n=== 结论:", "全部通过 ✅" if ok else "存在失败 ❌", "===")
     raise SystemExit(0 if ok else 1)

@@ -4,6 +4,7 @@
  * 当前版本：见下方 FIRMWARE_VERSION 宏（唯一版本号来源，勿在本注释里另写版本）
  * 历史版本：v1.0 首版 / v1.1 断线检测 / v1.2 门限自动下发 / v1.3 盲区过滤+防抖加固
  *           / v1.4 雷达配置协议按官方手册彻底重写（v1.2/v1.3 的命令字是错的）
+ *           / v1.5 有效目标的能量改为与选中的距离字段配对（不再取两者最大值）
  *
  * 硬件：ESP32 DevKit (CP2102) + HLK-LD2410C (UART 版)
  *
@@ -71,7 +72,7 @@
  *             只改注释/打印 → 修订号 +1（1.3.0 → 1.3.1）；
  *             接线或协议结构变化 → 主版本 +1（1.x → 2.0）。
  *   烧完务必在串口第一行确认：=== LD2410_DockNode 正式版 v<版本号> === */
-#define FIRMWARE_VERSION  "1.4.0"      // 固件版本号（字符串，必须带引号）
+#define FIRMWARE_VERSION  "1.5.0"      // 固件版本号（字符串，必须带引号）
 #define FIRMWARE_BUILD    "2026-12-10" // 烧录/发布日期，改版本时顺手更新
 
 const char* WIFI_SSID  = "1401";
@@ -188,23 +189,29 @@ void parseBuffer() {
   }
 }
 
-/* 取"有效目标"的距离与能量（v1.3）：
+/* 取"有效目标"的距离与能量（v1.5）：
    雷达一帧里有三个距离：detectDist（综合）、stillDist（静态）、moveDist（运动）。
    盲区自反射（约 4cm）常占据 detectDist，而真目标在 still/move 里。
    ★ 必须逐个挑「落在 [MIN_DIST_CM, MAX_DIST_CM] 内」的候选，
      而不是只取 detectDist 再判断——否则真目标会被自噪声顶掉。
-   能量取 move/still 中较大者（与 v1.2 语义一致）。
+   ★ 能量必须和被选中的那个距离配对（运动距离配运动能量，静止距离配静止能量）。
+     v1.4 及之前取 move/still 两者中较大者：静止距离有效但能量只有 5、运动能量却有
+     80 时，会被错判成有效目标。探测距离没有自己的能量，配两者中较大者。
    返回 true = 存在有效距离；返回 false 时 dist 仍给出最近候选，仅供打印/上报。 */
 static bool pickValid(uint16_t &dist, uint8_t &energy) {
   const uint16_t cand[3] = { st.detectDist, st.stillDist, st.moveDist };
-  energy = (st.stillEnergy > st.moveEnergy) ? st.stillEnergy : st.moveEnergy;
+  const uint8_t  candE[3] = {
+    (st.stillEnergy > st.moveEnergy) ? st.stillEnergy : st.moveEnergy,
+    st.stillEnergy, st.moveEnergy };
   for (uint8_t i = 0; i < 3; i++) {
     if (cand[i] >= MIN_DIST_CM && cand[i] <= MAX_DIST_CM) {
       dist = cand[i];
+      energy = candE[i];
       return true;
     }
   }
   dist = cand[0];
+  energy = candE[0];
   if (dist == 0) dist = (cand[1] > 0) ? cand[1] : cand[2];
   return false;
 }

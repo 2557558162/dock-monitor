@@ -27,6 +27,7 @@ import paho.mqtt.client as mqtt
 MQTT_HOST = os.environ.get("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 LOG_FILE = os.path.join(os.path.dirname(__file__), "dock_events.csv")
+BOOT_GRACE_SEC = 20  # 节点开机 20 秒内上报的 present=false 不算离场（开机默认空闲，还没来得及判到车）
 
 # 每个垛口的当前状态与计时
 docks: dict[int, dict] = defaultdict(lambda: {
@@ -99,6 +100,16 @@ def on_message(client, userdata, msg):
             d["since"] = time.time()
         else:
             d["since"] = None
+        return
+
+    uptime = data.get("uptime_s")
+    if d["present"] is None:
+        # 中枢刚启动收到的第一条：只同步状态，不记到位/离场
+        d["present"] = present
+        d["since"] = time.time() if present else None
+        return
+    if d["present"] and not present and isinstance(uptime, (int, float)) and uptime < BOOT_GRACE_SEC:
+        # 节点刚重启（开机默认空闲）：不是车走了，保留原到车时间，避免一次停靠被拆成两条 CSV
         return
 
     if present != d["present"]:

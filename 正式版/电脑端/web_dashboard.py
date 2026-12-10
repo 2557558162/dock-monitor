@@ -25,6 +25,7 @@ MQTT_HOST = os.environ.get("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 HTTP_PORT = 8765
 STALE_SEC = 90   # 超过此秒数没收到数据 → 判离线（兜底，防止 LWT 未转达时永久卡「有车」）
+BOOT_GRACE_SEC = 20  # 节点开机 20 秒内上报的 present=false 不算离场（开机默认空闲，还没来得及判到车）
 
 # ---------- 局域网 IP 自动探测（缓存 5 分钟，换环境重启即刷新） ----------
 _lan_ip = {"v": "127.0.0.1", "t": 0.0}
@@ -86,6 +87,7 @@ docks = defaultdict(lambda: {
     "fw": "",
 })
 leave_count = 0
+_count_day = datetime.now().strftime("%Y-%m-%d")   # 「今日离场」所属日期，跨天清零
 lock = threading.Lock()
 events = []          # 最近事件流：让页面能看见"到位/离场/雷达断线/恢复/掉线"
 EVENTS_MAX = 30
@@ -106,6 +108,15 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
     client.subscribe("dock/+/presence")
     client.subscribe("dock/+/status")
     print(f"[web] 已连 MQTT {MQTT_HOST}:{MQTT_PORT}")
+
+
+def _roll_day():
+    """跨过零点把「今日离场」清零（调用方需持有 lock）"""
+    global leave_count, _count_day
+    today = datetime.now().strftime("%Y-%m-%d")
+    if today != _count_day:
+        _count_day = today
+        leave_count = 0
 
 
 def on_message(client, userdata, msg):
@@ -148,7 +159,16 @@ def on_message(client, userdata, msg):
         d["fw"] = str(data.get("fw", "") or "")             # 固件版本号；老固件无此字段则为空
         is_test = bool(data.get("test", False))  # 自检假数据：显示但不计离场
         present = bool(data.get("present", False))
-        if present != d["present"]:
+        _roll_day()
+        uptime = data.get("uptime_s")
+        if d["present"] is None:
+            d["present"] = present                   # 看板刚启动的第一条：只同步状态，不算到位/离场
+            if present:
+                d["since"] = time.time()
+        elif (d["present"] and not present and isinstance(uptime, (int, float))
+              and uptime < BOOT_GRACE_SEC):
+            pass                                     # 节点刚重启：开机默认空闲，不是车走了，等它重新判定
+        elif present != d["present"]:
             d["present"] = present
             if present:
                 d["since"] = time.time()
@@ -200,8 +220,11 @@ def snapshot():
                 "fw": d.get("fw", ""),
                 "stale": stale,
             })
+    with lock:
+        _roll_day()
+        cnt = leave_count
     lan_ip = get_lan_ip()
-    return {"docks": out, "leave_count": leave_count,
+    return {"docks": out, "leave_count": cnt,
             "events": list(events),
             "lan_ip": lan_ip,
             "board_url": f"http://{lan_ip}:{HTTP_PORT}",
