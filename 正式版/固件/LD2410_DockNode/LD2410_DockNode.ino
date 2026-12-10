@@ -1,6 +1,9 @@
 /*
- * LD2410_DockNode —— 智慧装卸垛口「车辆到离场」检测节点  [正式版 v1.3]
+ * LD2410_DockNode —— 智慧装卸垛口「车辆到离场」检测节点
  * =========================================================
+ * 当前版本：见下方 FIRMWARE_VERSION 宏（唯一版本号来源，勿在本注释里另写版本）
+ * 历史版本：v1.0 首版 / v1.1 断线检测 / v1.2 门限自动下发 / v1.3 配置协议修正+盲区过滤+防抖加固
+ *
  * 硬件：ESP32 DevKit (CP2102) + HLK-LD2410C (UART 版)
  *
  * 接线（LD2410C → ESP32 DevKit）：
@@ -50,6 +53,16 @@
 
 /* ==================== 配置区 ==================== */
 #define DOCK_ID        1        // 垛口编号：1、2、3…（每个节点必须不同）
+
+/* ★★ 固件版本号 —— 以后每次烧录只改这一处 ★★
+ *   改法：只改下面的 FIRMWARE_VERSION 字符串，文件头注释、串口启动横幅、
+ *   MQTT 上报的 "fw" 字段会自动跟着变，不用再到处找。
+ *   版本规则：改了判定逻辑/参数 → 次版本 +1（1.3 → 1.4）；
+ *             只改注释/打印 → 修订号 +1（1.3.0 → 1.3.1）；
+ *             接线或协议结构变化 → 主版本 +1（1.x → 2.0）。
+ *   烧完务必在串口第一行确认：=== LD2410_DockNode 正式版 v<版本号> === */
+#define FIRMWARE_VERSION  "1.3.0"      // 固件版本号（字符串，必须带引号）
+#define FIRMWARE_BUILD    "2026-12-10" // 烧录/发布日期，改版本时顺手更新
 
 const char* WIFI_SSID  = "1401";
 const char* WIFI_PASS  = "87188376";
@@ -259,14 +272,14 @@ void publishState(bool force) {
   uint16_t dist; uint8_t energy; pickValid(dist, energy);
   unsigned long dur = present ? (millis() - presentSince) / 1000UL : 0;
 
-  char payload[320];
+  char payload[384];
   snprintf(payload, sizeof(payload),
-           "{\"dock\":%d,\"present\":%s,\"state\":%u,"
+           "{\"dock\":%d,\"fw\":\"%s\",\"present\":%s,\"state\":%u,"
            "\"move_dist\":%u,\"move_energy\":%u,"
            "\"still_dist\":%u,\"still_energy\":%u,"
            "\"dist_cm\":%u,\"detect_dist\":%u,\"energy\":%u,"
            "\"duration_s\":%lu,\"uptime_s\":%lu,\"radar_online\":%s}",
-           DOCK_ID, present ? "true" : "false", st.target,
+           DOCK_ID, FIRMWARE_VERSION, present ? "true" : "false", st.target,
            st.moveDist, st.moveEnergy, st.stillDist, st.stillEnergy,
            dist, st.detectDist, energy, dur, millis()/1000UL,
            (st.valid && (millis()-lastFrameMs <= RADAR_TIMEOUT_MS)) ? "true" : "false");
@@ -319,7 +332,8 @@ void setup() {
   snprintf(topicStatus, sizeof(topicStatus), "dock/%d/status", DOCK_ID);
 
   Serial.println();
-  Serial.println("=== LD2410_DockNode 正式版 v1.3 ===");
+  Serial.printf("=== LD2410_DockNode 正式版 v%s (build %s) ===\n",
+                FIRMWARE_VERSION, FIRMWARE_BUILD);
   Serial.printf("DOCK_ID=%d  DIST=%d~%dcm  MIN_ENERGY=%d  "
                 "ARRIVE_HOLD=%ds  LEAVE_HOLD=%ds  SENS=%d\n",
                 DOCK_ID, MIN_DIST_CM, MAX_DIST_CM, MIN_ENERGY, ARRIVE_HOLD_SEC,

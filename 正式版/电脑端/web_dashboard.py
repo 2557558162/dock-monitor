@@ -83,6 +83,7 @@ def qrcode_svg():
 docks = defaultdict(lambda: {
     "present": None, "dist_cm": 0, "rssi": 0, "energy": 0,
     "since": None, "online": False, "last_seen": 0, "radar_online": True,
+    "fw": "",
 })
 leave_count = 0
 lock = threading.Lock()
@@ -144,6 +145,7 @@ def on_message(client, userdata, msg):
         d["energy"] = data.get("energy", data.get("move_energy", 0))
         prev_radar = d["radar_online"]
         d["radar_online"] = data.get("radar_online", True)  # 固件新版字段；老固件缺省视为在线
+        d["fw"] = str(data.get("fw", "") or "")             # 固件版本号；老固件无此字段则为空
         is_test = bool(data.get("test", False))  # 自检假数据：显示但不计离场
         present = bool(data.get("present", False))
         if present != d["present"]:
@@ -195,6 +197,7 @@ def snapshot():
                 "rssi": d["rssi"],
                 "energy": d["energy"],
                 "radar_online": d["radar_online"] and not stale,
+                "fw": d.get("fw", ""),
                 "stale": stale,
             })
     lan_ip = get_lan_ip()
@@ -234,6 +237,7 @@ PAGE = r"""<!DOCTYPE html>
   .offline .state { color:#6b7688; }
   .radar_off .state { color:#f0a742; }
   .detail { font-size:13px; color:#8fa0b8; line-height:1.9; }
+  .fw { font-size:11px; color:#5f708a; margin-top:8px; letter-spacing:.3px; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:#3a4a66; }
   .free .dot{background:#38b97a;box-shadow:0 0 8px #38b97a;}
   .occupied .dot{background:#e2524f;box-shadow:0 0 8px #e2524f;}
@@ -317,6 +321,7 @@ async function refresh(){
           <div class="dock-no"><span class="dot"></span>垛口 ${x.dock}</div>
           <div class="state">${LABEL[x.state]}</div>
           <div class="detail">${detail}</div>
+          ${x.fw ? `<div class="fw">固件 v${x.fw}</div>` : ""}
         </div>`;
       }).join("");
     }
