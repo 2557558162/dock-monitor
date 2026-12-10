@@ -2,7 +2,8 @@
  * LD2410_DockNode —— 智慧装卸垛口「车辆到离场」检测节点
  * =========================================================
  * 当前版本：见下方 FIRMWARE_VERSION 宏（唯一版本号来源，勿在本注释里另写版本）
- * 历史版本：v1.0 首版 / v1.1 断线检测 / v1.2 门限自动下发 / v1.3 配置协议修正+盲区过滤+防抖加固
+ * 历史版本：v1.0 首版 / v1.1 断线检测 / v1.2 门限自动下发 / v1.3 盲区过滤+防抖加固
+ *           / v1.4 雷达配置协议按官方手册彻底重写（v1.2/v1.3 的命令字是错的）
  *
  * 硬件：ESP32 DevKit (CP2102) + HLK-LD2410C (UART 版)
  *
@@ -27,10 +28,7 @@
  *   并把离场防抖加到 60 秒。配置失败不影响主流程（仅打印提示）。
  *
  * v1.3 关键修复（5 项）：
- *   1. 配置协议彻底修正：LD2410C 用标准帧 FD FC FB FA + len + cmd + 04 03 02 01，
- *      且 0x10/0x11 设置门限每次只能设一个距离段（门限值 2 字节小端）。
- *      v1.2 误用了旧版 FF 开头协议 + 9 段一帧 → 雷达不认 → 全 FAIL。
- *      v1.3 逐门限（0~8 段）下发，ACK 按自带长度定位帧尾，校验命令码+状态码。
+ *   1. 配置协议修正（★后来证明仍是错的，见 v1.4）：当时以为命令字是单字节 0x01/0x10/0x11。
  *   2. 新增 MIN_DIST_CM 盲区过滤：雷达会"看见"自己（约 4cm 处，能量 69 级别的
  *      自反射噪声）。没有下限过滤时，垛口明明没车也会被判"有车"。
  *   3. pickValid() 逐候选挑选有效距离：detect/still/move 三个字段里只要有一个
@@ -38,7 +36,19 @@
  *   4. 防抖抗抖动：离场改为「距上次有效目标多久」（单帧抖动不再重置计时）；
  *      到车按「真实有效帧累计时长」判定，GLITCH_MS 粘滞只保持状态、不计入累计
  *      （否则 1.4 秒有效 + 1 秒粘滞会凑满 2 秒误判到车）。
- *   5. 兜底自愈：enter-cfg 失败重试一次；启动 5 秒仍无数据帧则重发退出配置命令。
+ *   5. 兜底自愈：进入配置失败重试一次；启动 5 秒仍无数据帧则重发结束配置命令。
+ *
+ * v1.4 关键修复 —— 雷达门限配置终于能真正下发（实机 [RADAR-CFG] 全 FAIL 的根因）：
+ *   查官方《LD2410C 串口通信协议 V1.09》确认：命令字是「2 字节小端」，v1.2/v1.3 用的
+ *   单字节 0x01 / 0x10 / 0x11 在协议里根本不存在 → 雷达不认 → 不回 ACK → 全 FAIL。
+ *   1. 使能配置 0x00FF（命令值 0x0001）；结束配置 0x00FE；距离门灵敏度 0x0064；
+ *      读取参数 0x0061（配置后读回校验）。
+ *   2. 0x0064 一次设置「所有距离门」（距离门值 0xFFFF），命令值 = 距离门字 0x0000
+ *      + 距离门值(4) + 运动灵敏度字 0x0001 + 值(4) + 静止灵敏度字 0x0002 + 值(4)。
+ *   3. ACK 校验重写：ACK 命令字 = 发送命令字 | 0x0100，返回值前 2 字节是状态(0 成功)。
+ *   4. 配置后用 0x0061 读回 0~8 门运动/静止灵敏度并打印、比对；不一致会明确告警。
+ *   5. 配置失败会在 loop 中最多重试 2 次（间隔 30 秒）；失败时打印收到的原始字节。
+ *   ★ 门限没下发成功时，雷达仍用出厂门限，静止目标会被它自己滤掉 → 60 秒后误判离场。
  *
  * MQTT 主题（hub.py / web_dashboard.py 订阅）：
  *   dock/<DOCK_ID>/presence  状态 JSON（变化时 + 每 HEARTBEAT_SEC 心跳，retain）
@@ -61,7 +71,7 @@
  *             只改注释/打印 → 修订号 +1（1.3.0 → 1.3.1）；
  *             接线或协议结构变化 → 主版本 +1（1.x → 2.0）。
  *   烧完务必在串口第一行确认：=== LD2410_DockNode 正式版 v<版本号> === */
-#define FIRMWARE_VERSION  "1.3.0"      // 固件版本号（字符串，必须带引号）
+#define FIRMWARE_VERSION  "1.4.0"      // 固件版本号（字符串，必须带引号）
 #define FIRMWARE_BUILD    "2026-12-10" // 烧录/发布日期，改版本时顺手更新
 
 const char* WIFI_SSID  = "1401";
@@ -189,79 +199,160 @@ static bool pickValid(uint16_t &dist, uint8_t &energy) {
   return false;
 }
 
-/* ---------------- v1.3 雷达门限自动配置（标准协议） ----------------
-   LD2410C 命令帧格式（官方协议）：
-     发送：FD FC FB FA + len(2字节小端) + data + 04 03 02 01
-     应答：FD FC FB FA + 02 00           + [命令码, 状态码] + 04 03 02 01
-           状态码 0x00 = 成功
-   关键命令：
-     0x01            进入配置模式（无参数）
-     0x10 门,00,值L,值H   设置「运动」门限——一次只能设一个距离段
-     0x11 门,00,值L,值H   设置「静态」门限——同上
-     0x02 00         退出配置模式并写入 Flash（永久生效）
-   v1.2 误用旧版 FF 开头协议且 9 段一帧 → 雷达不认 → 全 FAIL。 */
+static bool radarCfgOk = false;   // 门限配置是否成功（失败时 loop 里会有限次重试）
 
-// 发命令并等 ACK；ACK 必须是：头 FD FC FB FA、长度 02 00、命令码匹配、状态 0x00、尾 04 03 02 01
-static bool radarCmdAck(const uint8_t *data, uint16_t n, const char *name) {
-  uint8_t f[20];
+/* ---------------- v1.4 雷达门限自动配置（官方 LD2410C 协议 V1.09） ----------------
+   ★ v1.2 / v1.3 配置全 FAIL 的根因：命令字写错了。
+     LD2410C 的命令字是「2 字节小端」，不是单字节。v1.3 用的 0x01 / 0x10 / 0x11 在官方
+     协议里根本不存在（0x01 也不是"进入配置模式"）→ 雷达收到不认识的帧 → 不回 ACK → 全 FAIL。
+
+   帧格式（官方 2.1.2）：
+     发送：FD FC FB FA + 帧内数据长度(2字节小端，含命令字) + 命令字(2字节小端) + 命令值 + 04 03 02 01
+     ACK ：FD FC FB FA + 长度(2字节小端) + ACK命令字(2字节) + 返回值 + 04 03 02 01
+           ★ ACK 命令字 = 发送命令字 | 0x0100；返回值前 2 字节 = ACK 状态（0 成功 / 1 失败）
+
+   用到的命令（官方 2.2.1 / 2.2.7 / 2.2.4 / 2.2.2）：
+     0x00FF 使能配置   命令值 0x0001
+            FD FC FB FA 04 00 FF 00 01 00 04 03 02 01
+     0x0064 距离门灵敏度 命令值 = 距离门字(2) + 距离门值(4) + 运动灵敏度字(2) + 运动灵敏度值(4)
+            + 静止灵敏度字(2) + 静止灵敏度值(4)
+            参数字：距离门 0x0000 / 运动灵敏度 0x0001 / 静止灵敏度 0x0002
+            距离门值 = 0xFFFF 表示「所有距离门同时设置」
+     0x0061 读取参数   配置后读回校验用
+     0x00FE 结束配置   无命令值，雷达恢复工作模式（配置值掉电不丢失） */
+
+/* 发命令并等 ACK。
+   cmdWord        : 发送命令字（如 0x00FF）
+   val / valLen   : 命令值（可为 NULL / 0）
+   name           : 日志名
+   ackBuf / ackLen: 收到完整 ACK 后，把「返回值」部分（状态之后）拷出来，可为 NULL */
+static bool radarCmdAck(uint16_t cmdWord, const uint8_t *val, uint16_t valLen,
+                        const char *name, uint8_t *ackBuf = nullptr, uint16_t *ackLen = nullptr) {
+  uint8_t  f[40];
+  uint16_t dlen = 2 + valLen;                       // 帧内数据长度 = 命令字(2) + 命令值
   f[0] = 0xFD; f[1] = 0xFC; f[2] = 0xFB; f[3] = 0xFA;
-  f[4] = (uint8_t)(n & 0xFF); f[5] = (uint8_t)(n >> 8);
-  memcpy(f + 6, data, n);
-  f[6 + n] = 0x04; f[7 + n] = 0x03; f[8 + n] = 0x02; f[9 + n] = 0x01;
+  f[4] = (uint8_t)(dlen & 0xFF); f[5] = (uint8_t)(dlen >> 8);
+  f[6] = (uint8_t)(cmdWord & 0xFF); f[7] = (uint8_t)(cmdWord >> 8);
+  if (valLen) memcpy(f + 8, val, valLen);
+  uint16_t tail = 8 + valLen;
+  f[tail] = 0x04; f[tail+1] = 0x03; f[tail+2] = 0x02; f[tail+3] = 0x01;
 
-  while (Serial2.available()) Serial2.read();     // 冲掉残留字节（周期数据帧片段）
-  Serial2.write(f, n + 10);
+  while (Serial2.available()) Serial2.read();       // 冲掉残留字节（周期数据帧片段）
+  Serial2.write(f, tail + 4);
 
-  uint8_t  r[48];
+  const uint16_t expectAck = cmdWord | 0x0100;      // ★ ACK 命令字 = 发送命令字 | 0x0100
+  uint8_t  r[96];
   size_t   rn = 0;
   uint32_t t0 = millis();
   bool     ok = false;
-  while (millis() - t0 < 300) {                   // ACK 通常 10ms 内返回，300ms 兜底
+  uint16_t gotCmd = 0, gotStatus = 0xFFFF;
+
+  while (millis() - t0 < 400) {                     // ACK 通常 10ms 内返回，400ms 兜底
     while (Serial2.available() && rn < sizeof(r)) r[rn++] = Serial2.read();
     for (size_t i = 0; i + 10 <= rn; i++) {
       if (r[i] != 0xFD || r[i+1] != 0xFC || r[i+2] != 0xFB || r[i+3] != 0xFA) continue;
-      uint16_t alen = (uint16_t)r[i+4] | ((uint16_t)r[i+5] << 8);  // ACK 数据长度（标准为 2）
-      if (alen < 2 || alen > 16) continue;
-      size_t tail = i + 6 + alen;
-      if (tail + 4 > rn) continue;                                 // 帧未收全
-      if (r[i+6] != data[0] || r[i+7] != 0x00) continue;           // 命令码匹配 + 状态成功
-      if (r[tail] == 0x04 && r[tail+1] == 0x03 &&
-          r[tail+2] == 0x02 && r[tail+3] == 0x01) { ok = true; break; }
+      uint16_t alen = (uint16_t)r[i+4] | ((uint16_t)r[i+5] << 8);
+      if (alen < 4 || alen > 64) continue;          // 至少 命令字(2) + 状态(2)
+      size_t tl = i + 6 + alen;
+      if (tl + 4 > rn) continue;                    // 帧未收全
+      if (r[tl] != 0x04 || r[tl+1] != 0x03 || r[tl+2] != 0x02 || r[tl+3] != 0x01) continue;
+      gotCmd    = (uint16_t)r[i+6] | ((uint16_t)r[i+7] << 8);
+      gotStatus = (uint16_t)r[i+8] | ((uint16_t)r[i+9] << 8);
+      if (gotCmd != expectAck) continue;            // 不是本命令的 ACK，继续找
+      ok = (gotStatus == 0);
+      if (ok && ackBuf && ackLen) {                 // 返回值 = 状态之后的字节
+        uint16_t vlen = alen - 4;
+        if (vlen > 48) vlen = 48;
+        memcpy(ackBuf, r + i + 10, vlen);
+        *ackLen = vlen;
+      }
+      break;
     }
-    if (ok) break;
+    if (ok || gotCmd == expectAck) break;
     delay(5);
   }
-  Serial.printf("[RADAR-CFG] %-10s %s\n", name, ok ? "OK" : "FAIL");
+
+  if (ok) {
+    Serial.printf("[RADAR-CFG] %-14s OK\n", name);
+  } else if (gotCmd == expectAck) {
+    Serial.printf("[RADAR-CFG] %-14s FAIL (雷达应答状态=%u，命令被拒绝)\n", name, gotStatus);
+  } else {
+    Serial.printf("[RADAR-CFG] %-14s FAIL (无应答，收到 %u 字节)\n", name, (unsigned)rn);
+    if (rn) {                                       // 打印原始字节，方便下次定位
+      Serial.print("[RADAR-CFG]   rx=");
+      for (size_t k = 0; k < rn && k < 24; k++) Serial.printf("%02X ", r[k]);
+      Serial.println();
+    }
+  }
   return ok;
 }
 
-void configureRadarSensitivity() {
-  delay(300);                                     // 雷达上电稳定
+/* 配置全部门限并读回校验（v1.4 官方协议）。返回是否全部成功。 */
+static bool configureRadarSensitivity() {
+  delay(300);                                       // 雷达上电稳定
   while (Serial2.available()) Serial2.read();
 
-  const uint8_t enter[] = {0x01};                 // 进入配置模式
-  bool ok1 = radarCmdAck(enter, 1, "enter-cfg");
-  if (!ok1) {                                     // 雷达上电慢时首次会失败，500ms 后重试一次
+  // 1) 使能配置模式：命令字 0x00FF，命令值 0x0001
+  const uint8_t enableVal[] = {0x01, 0x00};
+  bool ok = radarCmdAck(0x00FF, enableVal, 2, "enable-cfg");
+  if (!ok) {                                        // 雷达上电慢时首次可能失败，500ms 后重试一次
     delay(500);
-    ok1 = radarCmdAck(enter, 1, "enter-retry");
+    ok = radarCmdAck(0x00FF, enableVal, 2, "enable-retry");
+  }
+  if (!ok) {
+    Serial.println("[RADAR-CFG] 进不了配置模式 → 保持出厂门限（静止目标可能被雷达自身滤掉）");
+    return false;
   }
 
-  bool ok2 = true, ok3 = true;
-  if (ok1) {
-    for (uint8_t g = 0; g <= 8; g++) {            // 0~8 共 9 个距离段，逐段下发
-      uint8_t mv[5] = {0x10, g, 0x00, (uint8_t)(SENS_ALL_GATES & 0xFF),
-                       (uint8_t)(SENS_ALL_GATES >> 8)};
-      if (!radarCmdAck(mv, 5, "move-set"))  ok2 = false;
-      uint8_t sv[5] = {0x11, g, 0x00, (uint8_t)(SENS_ALL_GATES & 0xFF),
-                       (uint8_t)(SENS_ALL_GATES >> 8)};
-      if (!radarCmdAck(sv, 5, "still-set")) ok3 = false;
+  // 2) 一次性设置所有距离门：运动 + 静止灵敏度 = SENS_ALL_GATES
+  //    命令值 = 距离门字 0x0000 + 距离门值 0x0000FFFF（所有门）
+  //           + 运动灵敏度字 0x0001 + 值(4字节小端) + 静止灵敏度字 0x0002 + 值(4字节小端)
+  uint8_t sensVal[18];
+  sensVal[0]  = 0x00; sensVal[1]  = 0x00;           // 距离门字 0x0000
+  sensVal[2]  = 0xFF; sensVal[3]  = 0xFF;           // 距离门值低 2 字节 = 0xFFFF（所有门）
+  sensVal[4]  = 0x00; sensVal[5]  = 0x00;           // 距离门值高 2 字节
+  sensVal[6]  = 0x01; sensVal[7]  = 0x00;           // 运动灵敏度字 0x0001
+  sensVal[8]  = (uint8_t)(SENS_ALL_GATES & 0xFF);
+  sensVal[9]  = (uint8_t)(SENS_ALL_GATES >> 8);
+  sensVal[10] = 0x00; sensVal[11] = 0x00;
+  sensVal[12] = 0x02; sensVal[13] = 0x00;           // 静止灵敏度字 0x0002
+  sensVal[14] = (uint8_t)(SENS_ALL_GATES & 0xFF);
+  sensVal[15] = (uint8_t)(SENS_ALL_GATES >> 8);
+  sensVal[16] = 0x00; sensVal[17] = 0x00;
+  bool okSet = radarCmdAck(0x0064, sensVal, 18, "sens-set");
+
+  // 3) 读回校验：0x0061 读取参数
+  //    返回值 = 头 0xAA + 最大距离门 N + 配置最大运动门 + 配置最大静止门
+  //           + 0~N 运动灵敏度 + 0~N 静止灵敏度 + 无人持续时间(2字节)
+  uint8_t  rb[48]; uint16_t rlen = 0;
+  bool okRead = radarCmdAck(0x0061, nullptr, 0, "read-back", rb, &rlen);
+  bool match = false;
+  if (okRead && rlen >= 22) {
+    Serial.printf("[RADAR-CFG] 读回: 最大门=%u 配置运动门=%u 配置静止门=%u\n", rb[1], rb[2], rb[3]);
+    Serial.print("[RADAR-CFG] 运动灵敏度:");
+    for (uint8_t g = 0; g <= 8 && (uint16_t)(4 + g) < rlen; g++) Serial.printf(" %u", rb[4 + g]);
+    Serial.print("\n[RADAR-CFG] 静止灵敏度:");
+    for (uint8_t g = 0; g <= 8 && (uint16_t)(13 + g) < rlen; g++) Serial.printf(" %u", rb[13 + g]);
+    Serial.println();
+    // 门 0/门 1 的静止灵敏度出厂不可设置，校验时跳过
+    match = true;
+    for (uint8_t g = 0; g <= 8; g++) {
+      if ((uint16_t)(4 + g) < rlen && rb[4 + g] != SENS_ALL_GATES) match = false;
+      if (g >= 2 && (uint16_t)(13 + g) < rlen && rb[13 + g] != SENS_ALL_GATES) match = false;
     }
   }
-  const uint8_t exitCmd[] = {0x02, 0x00};         // 退出并写入 Flash（永久生效）
-  radarCmdAck(exitCmd, 2, "exit-save");
 
-  Serial.printf("[RADAR-CFG] 门限=%u/段(运动+静态) 配置%s\n", SENS_ALL_GATES,
-                (ok1 && ok2 && ok3) ? "成功" : "失败(仍用出厂门限)");
+  // 4) 结束配置：命令字 0x00FE（配置值掉电不丢失）
+  bool okExit = radarCmdAck(0x00FE, nullptr, 0, "end-cfg");
+
+  if (okSet && match) {
+    Serial.printf("[RADAR-CFG] 门限=%u/全部门(运动+静止) 配置成功，读回校验一致\n", SENS_ALL_GATES);
+  } else if (okSet) {
+    Serial.printf("[RADAR-CFG] 门限=%u 下发成功，但读回校验不一致（见上方读回值）\n", SENS_ALL_GATES);
+  } else {
+    Serial.printf("[RADAR-CFG] 门限=%u 配置失败（仍用出厂门限，静止目标可能被滤掉）\n", SENS_ALL_GATES);
+  }
+  return okSet && okExit;
 }
 
 /* ---------------- MQTT ---------------- */
@@ -340,7 +431,7 @@ void setup() {
                 LEAVE_HOLD_SEC, SENS_ALL_GATES);
 
   Serial2.begin(256000, SERIAL_8N1, 16, 17);
-  configureRadarSensitivity();   // v1.3: 标准协议逐门限下发，降低运动/静态门限防静止目标被滤掉
+  radarCfgOk = configureRadarSensitivity();   // v1.4: 官方协议一次性下发全部门限 + 读回校验
   ensureWifi();
   lastMqttTry = millis() - 5000;   // 允许立刻尝试一次
 }
@@ -367,12 +458,20 @@ void loop() {
     publishState(true);
   }
 
-  // 2.2) ★ 兜底自愈：启动 5 秒后雷达仍无任何数据帧 → 可能卡在配置模式，重发退出命令
+  // 2.2) ★ 兜底自愈：启动 5 秒后雷达仍无任何数据帧 → 可能卡在配置模式，重发结束配置命令
   static bool exitRetried = false;
   if (!exitRetried && millis() > 5000 && lastFrameMs == 0) {
     exitRetried = true;
-    const uint8_t exitCmd[] = {0x02, 0x00};
-    radarCmdAck(exitCmd, 2, "exit-retry");
+    radarCmdAck(0x00FE, nullptr, 0, "end-retry");   // v1.4 官方结束配置命令
+  }
+
+  // 2.3) ★ 配置失败自愈：门限没下发成功会让静止目标被雷达自身滤掉 → 最多再试 2 次，间隔 30 秒
+  static uint8_t  cfgRetry  = 0;
+  static uint32_t lastCfgMs = millis();
+  if (!radarCfgOk && cfgRetry < 2 && lastFrameMs > 0 && millis() - lastCfgMs > 30000) {
+    cfgRetry++; lastCfgMs = millis();
+    Serial.printf("[RADAR-CFG] 第 %u 次重试配置...\n", cfgRetry);
+    radarCfgOk = configureRadarSensitivity();
   }
 
   // 3) 原始判定：雷达在线 + 有目标 + 存在有效距离(40~350cm) + 能量够
@@ -441,10 +540,11 @@ void loop() {
   static uint32_t lastPrint = 0;
   if (millis() - lastPrint >= 5000) {
     lastPrint = millis();
-    Serial.printf("[STATE] DOCK=%d present=%s raw=%s radar=%s state=%s(%u) dist=%ucm energy=%u\n",
+    Serial.printf("[STATE] DOCK=%d present=%s raw=%s radar=%s state=%s(%u) dist=%ucm%s energy=%u\n",
                   DOCK_ID, present ? "true" : "false", rawNow ? "1" : "0",
                   radarOnline ? "ON" : "OFF",
-                  stateName(st.target), st.target, dist, energy);
+                  stateName(st.target), st.target, dist,
+                  hasValid ? "" : "(无效:不在40~350cm)", energy);
   }
 
   delay(20);
