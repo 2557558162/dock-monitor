@@ -125,6 +125,7 @@ uint32_t presentSince = 0;
 uint32_t lastPublish = 0;
 uint32_t lastMqttTry = 0;
 uint32_t lastFrameMs = 0;       // 最近一次收到有效雷达帧的时间（用于断线检测）
+bool     everFrame = false;     // 是否收到过真实数据帧（配置后会重置 lastFrameMs，不能用它判断）
 
 char topicData[48];
 char topicStatus[48];
@@ -137,13 +138,21 @@ static const char *stateName(uint8_t s) {
   }
 }
 
-/* ---------------- 雷达帧解析 ---------------- */
+/* ---------------- 雷达帧解析 ----------------
+   官方《LD2410C 串口通信协议 V1.09》2.3.1 / 2.3.2：
+     帧内数据 = 数据类型(1) + 头部 0xAA + 目标数据(9) + 尾部 0x55 0x00
+     数据类型：0x02 = 目标基本信息；0x01 = 工程模式（基本数据仍在最前面，后面追加各门能量）
+     目标数据（表13）= 目标状态(1) + 运动距离(2,小端) + 运动能量(1)
+                      + 静止距离(2,小端) + 静止能量(1) + 探测距离(2,小端)
+   官方示例：02 AA | 02 51 00 00 00 00 3B 00 00 | 55 00
+             → 状态=02(静止) 运动距离=81cm 运动能量=0 静止距离=0 静止能量=59 探测距离=0 */
 void handleFrame(const uint8_t *p, uint16_t n) {
-  // 数据区前导两种兼容：02 AA ... 或 AA 00 ...
-  const uint8_t *q = NULL;
-  if (n >= 11 && p[0] == 0x02 && p[1] == 0xAA) q = p + 2;
-  else if (n >= 11 && p[0] == 0xAA)             q = p + 2;
-  if (!q) return;
+  // ★ 只认官方格式：数据类型 0x01/0x02 + 头部 0xAA
+  //   v1.3 之前还有个「p[0]==0xAA 就 q=p+2」的兼容分支，会造成字段错位，已删除
+  if (n < 11) return;
+  if (!((p[0] == 0x02 || p[0] == 0x01) && p[1] == 0xAA)) return;
+  const uint8_t *q = p + 2;
+
   st.target      = q[0];
   st.moveDist    = (uint16_t)q[1] | ((uint16_t)q[2] << 8);
   st.moveEnergy  = q[3];
@@ -152,6 +161,7 @@ void handleFrame(const uint8_t *p, uint16_t n) {
   st.detectDist  = (uint16_t)q[7] | ((uint16_t)q[8] << 8);
   st.valid = true;
   lastFrameMs = millis();       // 收到有效帧，刷新雷达在线时间
+  everFrame = true;             // 记录"确实收到过真实数据帧"（区别于配置后重置的时间戳）
 }
 
 void parseBuffer() {
@@ -287,8 +297,9 @@ static bool radarCmdAck(uint16_t cmdWord, const uint8_t *val, uint16_t valLen,
   return ok;
 }
 
-/* 配置全部门限并读回校验（v1.4 官方协议）。返回是否全部成功。 */
-static bool configureRadarSensitivity() {
+/* 配置全部门限并读回校验（v1.4 官方协议）。返回是否全部成功。
+   ★ 这是内部实现，外层请调用 configureRadarSensitivity()（它负责配置前后的状态清理）。 */
+static bool configureRadarInner() {
   delay(300);                                       // 雷达上电稳定
   while (Serial2.available()) Serial2.read();
 
@@ -353,6 +364,25 @@ static bool configureRadarSensitivity() {
     Serial.printf("[RADAR-CFG] 门限=%u 配置失败（仍用出厂门限，静止目标可能被滤掉）\n", SENS_ALL_GATES);
   }
   return okSet && okExit;
+}
+
+/* 对外入口：配置前清空解析缓冲，配置后修复时间戳与旧数据，避免误判。
+   ★ 为什么必须包一层：配置是阻塞调用，最坏耗时约 2.8 秒（4 次 ACK 超时 + 2 次延时），
+     而 RADAR_TIMEOUT_MS 只有 3 秒。若不处理：
+       1) 配置结束后 lastFrameMs 仍是几秒前的值 → 立刻误判「雷达断线」→ 1 秒快速离场；
+       2) 解析缓冲里配置前的残留帧会被当成新帧 → 旧数据参与判定。
+     因此配置后：清空缓冲与硬件 FIFO、丢弃旧目标数据、给 3 秒宽限再重新计超时。 */
+static bool configureRadarSensitivity() {
+  blen = 0;                                         // 清空解析缓冲（配置前残留帧作废）
+  bool ok = configureRadarInner();
+
+  while (Serial2.available()) Serial2.read();       // 冲掉硬件 FIFO 里的残留字节
+  blen = 0;
+  st.target = 0;                                    // 旧目标数据作废，等下一帧真实数据
+  st.moveDist = 0; st.stillDist = 0; st.detectDist = 0;
+  st.moveEnergy = 0; st.stillEnergy = 0;
+  lastFrameMs = millis();                           // 给予 RADAR_TIMEOUT_MS 的宽限，避免误判断线
+  return ok;
 }
 
 /* ---------------- MQTT ---------------- */
@@ -458,9 +488,10 @@ void loop() {
     publishState(true);
   }
 
-  // 2.2) ★ 兜底自愈：启动 5 秒后雷达仍无任何数据帧 → 可能卡在配置模式，重发结束配置命令
+  // 2.2) ★ 兜底自愈：启动 5 秒后仍没收到任何真实数据帧 → 可能卡在配置模式，重发结束配置命令
+  //      ★ 必须用 everFrame 判断：配置结束后 lastFrameMs 会被重置为当前时间，不能代表"收到过帧"
   static bool exitRetried = false;
-  if (!exitRetried && millis() > 5000 && lastFrameMs == 0) {
+  if (!exitRetried && millis() > 5000 && !everFrame) {
     exitRetried = true;
     radarCmdAck(0x00FE, nullptr, 0, "end-retry");   // v1.4 官方结束配置命令
   }
@@ -468,7 +499,7 @@ void loop() {
   // 2.3) ★ 配置失败自愈：门限没下发成功会让静止目标被雷达自身滤掉 → 最多再试 2 次，间隔 30 秒
   static uint8_t  cfgRetry  = 0;
   static uint32_t lastCfgMs = millis();
-  if (!radarCfgOk && cfgRetry < 2 && lastFrameMs > 0 && millis() - lastCfgMs > 30000) {
+  if (!radarCfgOk && cfgRetry < 2 && everFrame && millis() - lastCfgMs > 30000) {
     cfgRetry++; lastCfgMs = millis();
     Serial.printf("[RADAR-CFG] 第 %u 次重试配置...\n", cfgRetry);
     radarCfgOk = configureRadarSensitivity();
