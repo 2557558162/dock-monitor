@@ -13,6 +13,7 @@
 import json
 import os
 import time
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
@@ -24,6 +25,60 @@ MQTT_HOST = os.environ.get("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 HTTP_PORT = 8765
 STALE_SEC = 90   # 超过此秒数没收到数据 → 判离线（兜底，防止 LWT 未转达时永久卡「有车」）
+
+# ---------- 局域网 IP 自动探测（缓存 5 分钟，换环境重启即刷新） ----------
+_lan_ip = {"v": "127.0.0.1", "t": 0.0}
+
+
+def get_lan_ip():
+    now = time.time()
+    if _lan_ip["t"] and now - _lan_ip["t"] < 300:
+        return _lan_ip["v"]
+    ip = "127.0.0.1"
+    try:  # 不真实发包，仅让系统选择出口网卡
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1)
+        s.connect(("223.5.5.5", 80))
+        cand = s.getsockname()[0]
+        s.close()
+        if cand and not cand.startswith("127."):
+            ip = cand
+    except Exception:
+        pass
+    if ip == "127.0.0.1":
+        try:  # 离线兜底：取本机 hostname 解析
+            cand = socket.gethostbyname(socket.gethostname())
+            if cand and not cand.startswith("127."):
+                ip = cand
+        except Exception:
+            pass
+    _lan_ip["v"], _lan_ip["t"] = ip, now
+    return ip
+
+
+_qr = {"ip": None, "svg": None}
+
+
+def qrcode_svg():
+    """看板地址二维码 SVG；qrcode 库缺失时返回 None（页面仍显示地址文字）"""
+    ip = get_lan_ip()
+    if _qr["ip"] == ip and _qr["svg"]:
+        return _qr["svg"]
+    try:
+        import io
+        import qrcode
+        import qrcode.image.svg
+        qr = qrcode.QRCode(image_factory=qrcode.image.svg.SvgPathImage,
+                           box_size=10, border=2)
+        qr.add_data(f"http://{ip}:{HTTP_PORT}")
+        qr.make(fit=True)
+        buf = io.BytesIO()  # lxml 环境下 SVG 按 bytes 写入，必须用二进制流
+        qr.make_image().save(buf)
+        svg = buf.getvalue().decode("utf-8")
+        _qr["ip"], _qr["svg"] = ip, svg
+        return svg
+    except Exception:
+        return None
 
 docks = defaultdict(lambda: {
     "present": None, "dist_cm": 0, "rssi": 0, "energy": 0,
@@ -142,8 +197,11 @@ def snapshot():
                 "radar_online": d["radar_online"] and not stale,
                 "stale": stale,
             })
+    lan_ip = get_lan_ip()
     return {"docks": out, "leave_count": leave_count,
             "events": list(events),
+            "lan_ip": lan_ip,
+            "board_url": f"http://{lan_ip}:{HTTP_PORT}",
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
 
@@ -193,6 +251,14 @@ PAGE = r"""<!DOCTYPE html>
   .ev.radar_off .m { color:#f0a742; }
   .ev.radar_on .m { color:#4fd1c5; }
   .ev-empty { color:#5f6d84; font-size:13px; }
+  #qrbtn { background:#1b2a45; color:#4fd1c5; border:1px solid #2d4160; border-radius:10px; padding:10px 16px; font-size:13px; cursor:pointer; font-family:inherit; }
+  #qrbtn:hover { background:#22345a; }
+  #qrmodal { display:none; position:fixed; left:0; top:0; right:0; bottom:0; background:rgba(5,10,20,.66); z-index:99; align-items:center; justify-content:center; }
+  #qrmodal.show { display:flex; }
+  #qrmodal .panel { background:#151f33; border:1px solid #24324c; border-radius:14px; padding:26px 30px; text-align:center; max-width:340px; }
+  #qrmodal img { width:250px; height:250px; background:#fff; border-radius:10px; padding:8px; display:block; margin:0 auto; }
+  #qrmodal .u { margin-top:12px; font-family:Consolas,monospace; color:#4fd1c5; font-size:15px; }
+  #qrmodal .tip { margin-top:8px; color:#7d8ba3; font-size:12px; line-height:1.6; }
 </style>
 </head>
 <body>
@@ -202,6 +268,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="sub" id="clock">连接中...</div>
     </div>
     <div class="stat">
+      <button id="qrbtn" type="button" onclick="document.getElementById('qrmodal').classList.add('show')">手机扫码</button>
       <div><b id="total">0</b><span>今日离场</span></div>
       <div><b id="online">0</b><span>在线节点</span></div>
     </div>
@@ -211,6 +278,15 @@ PAGE = r"""<!DOCTYPE html>
     <h2>事件流（最近 30 条）</h2>
     <div id="events"><div class="ev-empty">暂无事件</div></div>
   </div>
+  <div id="qrmodal" onclick="document.getElementById('qrmodal').classList.remove('show')">
+    <div class="panel" onclick="event.stopPropagation()">
+      <div style="font-size:14px;color:#9fb0c8;margin-bottom:14px;">手机连同一 WiFi 后扫码打开</div>
+      <img id="qrimg" src="/qrcode.svg" alt="看板二维码">
+      <div class="u" id="qrurl"></div>
+      <div class="tip">二维码永远指向当前这台电脑，IP 变了不用改任何配置</div>
+      <div style="margin-top:14px;"><button id="qrbtn" type="button" onclick="document.getElementById('qrmodal').classList.remove('show')">关闭</button></div>
+    </div>
+  </div>
 <script>
 const LABEL = {free:"空闲", occupied:"有车", offline:"离线", radar_off:"雷达断线"};
 async function refresh(){
@@ -218,6 +294,8 @@ async function refresh(){
     const r = await fetch("/api/status?t="+Date.now());
     const d = await r.json();
     document.getElementById("clock").textContent = "最后更新 " + d.time + "  ·  自动刷新 2 秒";
+    const bu = document.getElementById("qrurl");
+    if(bu && d.board_url) bu.textContent = d.board_url;
     document.getElementById("total").textContent = d.leave_count;
     document.getElementById("online").textContent = d.docks.filter(x=>x.state==="occupied"||x.state==="free").length;
     const grid = document.getElementById("grid");
@@ -262,6 +340,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/qrcode.svg"):
+            svg = qrcode_svg()
+            if svg:
+                body = svg.encode("utf-8")
+                ctype = "image/svg+xml"
+                code = 200
+            else:
+                body = "qrcode library missing".encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+                code = 503
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
