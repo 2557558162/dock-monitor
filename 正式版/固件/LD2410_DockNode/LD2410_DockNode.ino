@@ -1,5 +1,5 @@
 /*
- * LD2410_DockNode —— 智慧装卸垛口「车辆到离场」检测节点  [正式版 v1.1]
+ * LD2410_DockNode —— 智慧装卸垛口「车辆到离场」检测节点  [正式版 v1.2]
  * =========================================================
  * 硬件：ESP32 DevKit (CP2102) + HLK-LD2410C (UART 版)
  *
@@ -15,6 +15,12 @@
  *   离场 = 雷达报告无目标(target=0)，持续 LEAVE_HOLD_SEC 秒。
  *   ★ 距离是「上限」不是「卡死值」：LD2410C 最近只能测到约 30cm（物理盲区），
  *     所以 MAX_DIST_CM 必须 > 30，否则永远判不出有车。正式值 350cm 覆盖垛口范围。
+ *
+ * v1.2 关键修复 —— 静止目标误判离场：
+ *   LD2410C 出厂默认静态门限约 50，静止人体/停稳车辆（呼吸级微动，能量常为
+ *   20~46）会被雷达自身滤掉 → target=0 → 30 秒后误判离场。
+ *   v1.2 启动时自动下发配置：所有距离段运动/静态门限 = SENS值（默认20），
+ *   并把离场防抖加到 60 秒。配置失败不影响主流程（仅打印提示）。
  *
  * MQTT 主题（hub.py / web_dashboard.py 订阅）：
  *   dock/<DOCK_ID>/presence  状态 JSON（变化时 + 每 HEARTBEAT_SEC 心跳，retain）
@@ -39,9 +45,12 @@ const uint16_t MQTT_PORT = 1883;
 #define MAX_DIST_CM      350     // 有效检测距离上限(cm)：超过判无车。必须 > 30（雷达盲区）
 #define MIN_ENERGY        20     // 能量门限：低于此值视为噪声
 #define ARRIVE_HOLD_SEC    2     // 连续「有目标」2 秒 → 判定到车（防抖）
-#define LEAVE_HOLD_SEC    30     // 连续「无目标」30 秒 → 判定离场（防车停稳误判）
+#define LEAVE_HOLD_SEC    60     // 连续「无目标」60 秒 → 判定离场（v1.2: 30→60，防静止目标偶发丢失）
 #define HEARTBEAT_SEC     30     // 心跳上报间隔(秒)
 #define RADAR_TIMEOUT_MS  3000   // 雷达无数据超过 3 秒 → 视为雷达断线，立即离场（拔线/断电检测）
+
+/* v1.2 门限自动配置 —— 解决「静止目标被雷达滤掉」 */
+#define SENS_ALL_GATES    20     // 全部距离段（0~8）运动+静态门限统一设为此值
 /* ==================================================================== */
 
 #define LED_PIN 2               // 板载 LED（多数 DevKit 低电平点亮）
@@ -136,6 +145,64 @@ static void pick(uint16_t &dist, uint8_t &energy) {
   energy = (st.stillEnergy > st.moveEnergy) ? st.stillEnergy : st.moveEnergy;
 }
 
+/* ---------------- v1.2 雷达门限自动配置 ----------------
+   目的：LD2410C 出厂默认静态门限约 50，静止人体/停稳车辆的呼吸级微动
+   （能量 20~46）会被雷达自身滤掉 → target=0 → 误判离场。
+   这里在启动时通过配置帧把 0~8 全部距离段的运动/静态门限统一设为
+   SENS_ALL_GATES（默认 20），配置写入雷达 Flash，一次成功永久生效。
+   任一步失败不影响主流程（雷达继续用出厂门限，仅打印提示）。 */
+
+// 配置帧：FD FC FB FA + len(2,小端) + data + 04 03 02 01
+void radarSendCmd(const uint8_t *data, uint16_t n) {
+  uint8_t f[32];
+  f[0] = 0xFD; f[1] = 0xFC; f[2] = 0xFB; f[3] = 0xFA;
+  f[4] = (uint8_t)(n & 0xFF); f[5] = (uint8_t)(n >> 8);
+  memcpy(f + 6, data, n);
+  f[6 + n] = 0x04; f[7 + n] = 0x03; f[8 + n] = 0x02; f[9 + n] = 0x01;
+  while (Serial2.available()) Serial2.read();   // 清残留字节
+  Serial2.write(f, n + 10);
+}
+
+// 等 250ms 收应答；应答含 FF 且状态字节为 00 视为成功
+bool radarWaitAck(const char *name) {
+  uint8_t r[32]; size_t rn = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 250) {
+    while (Serial2.available() && rn < sizeof(r)) r[rn++] = Serial2.read();
+    delay(5);
+  }
+  bool ok = false;
+  for (size_t i = 0; i + 2 < rn; i++)
+    if (r[i] == 0xFF && r[i + 2] == 0x00) { ok = true; break; }
+  Serial.printf("[RADAR-CFG] %-10s %s (rx=%u)\n", name, ok ? "OK" : "FAIL", rn);
+  return ok;
+}
+
+void configureRadarSensitivity() {
+  uint8_t gates[9];
+  for (uint8_t i = 0; i < 9; i++) gates[i] = SENS_ALL_GATES;
+
+  Serial2.flush();
+  delay(50);
+
+  const uint8_t enter[] = {0xFF, 0x01, 0x00};          // 进入配置模式
+  radarSendCmd(enter, 3);   delay(30);  bool ok1 = radarWaitAck("enter-cfg");
+
+  uint8_t mv[13] = {0x10, 0x00, 0x00, 0x00};           // 运动门限 g0~g8
+  memcpy(mv + 4, gates, 9);
+  radarSendCmd(mv, 13);     delay(30);  bool ok2 = radarWaitAck("move-gates");
+
+  uint8_t sv[13] = {0x11, 0x00, 0x00, 0x00};           // 静态门限 g0~g8
+  memcpy(sv + 4, gates, 9);
+  radarSendCmd(sv, 13);     delay(30);  bool ok3 = radarWaitAck("still-gates");
+
+  const uint8_t exitCmd[] = {0x02, 0x00};              // 退出配置（写入 Flash）
+  radarSendCmd(exitCmd, 2); delay(30);  radarWaitAck("exit-save");
+
+  Serial.printf("[RADAR-CFG] 门限=%u/段(运动+静态) 配置%s\n", SENS_ALL_GATES,
+                (ok1 && ok2 && ok3) ? "成功" : "部分失败(不影响主流程)");
+}
+
 /* ---------------- MQTT ---------------- */
 void publishState(bool force) {
   if (!mqtt.connected()) return;
@@ -204,12 +271,14 @@ void setup() {
   snprintf(topicStatus, sizeof(topicStatus), "dock/%d/status", DOCK_ID);
 
   Serial.println();
-  Serial.println("=== LD2410_DockNode 正式版 v1.1 ===");
+  Serial.println("=== LD2410_DockNode 正式版 v1.2 ===");
   Serial.printf("DOCK_ID=%d  MAX_DIST_CM=%d  MIN_ENERGY=%d  "
-                "ARRIVE_HOLD=%ds  LEAVE_HOLD=%ds\n",
-                DOCK_ID, MAX_DIST_CM, MIN_ENERGY, ARRIVE_HOLD_SEC, LEAVE_HOLD_SEC);
+                "ARRIVE_HOLD=%ds  LEAVE_HOLD=%ds  SENS=%d\n",
+                DOCK_ID, MAX_DIST_CM, MIN_ENERGY, ARRIVE_HOLD_SEC, LEAVE_HOLD_SEC,
+                SENS_ALL_GATES);
 
   Serial2.begin(256000, SERIAL_8N1, 16, 17);
+  configureRadarSensitivity();   // v1.2: 降低运动/静态门限，防静止目标被滤掉
   ensureWifi();
   lastMqttTry = millis() - 5000;   // 允许立刻尝试一次
 }
